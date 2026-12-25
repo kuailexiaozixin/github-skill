@@ -12,7 +12,9 @@
      拼接后按 size / 可选 sha256 校验，失败不影响源站。
   4) 克隆慢多在数据卷：按场景选 blobless/shallow/sparse 减量 + 并行 checkout。
 
-判据用"会实际使用的客户端/域名"测；顶 IP 只绕 DNS，不绕代理（系统有代理时优先走代理）。
+判据用"会实际使用的客户端/域名"测；顶 IP 只绕 DNS，不绕代理。
+存在 HTTPS_PROXY/https_proxy 时，HTTPS 连接经 HTTP CONNECT 隧道走代理，
+且不展开顶 IP 直连线路（纯代理环境下直连会挂死）。
 纯标准库、跨平台、零第三方依赖。所有 IP 运行时发现、不写死、不跨会话缓存。
 
 用法：
@@ -148,7 +150,23 @@ def best_ip(host: str, rounds: int = 3) -> str | None:
     return ranked[0]["ip"] if ranked and ranked[0]["tls_ms"] is not None else None
 
 
+def _proxy_for(host: str) -> tuple[str, int] | None:
+    """返回 host 对应的 HTTP 代理 (host, port)；NO_PROXY 命中或未设置时返回 None。"""
+    proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+             or os.environ.get("ALL_PROXY") or os.environ.get("all_proxy") or "")
+    if not proxy:
+        return None
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    for item in no_proxy.split(","):
+        item = item.strip().lstrip(".")
+        if item and (host == item or host.endswith("." + item)):
+            return None
+    u = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    return (u.hostname, u.port or 80) if u.hostname else None
+
 def _try_hosts(host: str, rounds: int = 2) -> list[str | None]:
+    if _proxy_for(host):
+        return [None]      # 代理模式：顶 IP 直连不可用，只留 CONNECT 隧道
     ranked = rank_ips(host, rounds=rounds)
     ips = [r["ip"] for r in ranked if r["tls_ms"] is not None]
     return ips[:3] + [None]
@@ -165,9 +183,15 @@ def _url_parts(url: str) -> tuple[str, str, int, str]:
 
 
 def _open_conn(scheme: str, host: str, port: int, ip: str | None, timeout: float):
-    """ip=None 走系统解析；https 顶 IP 用独立 socket + SNI=真实域名（保证书校验）。"""
+    """ip=None 走系统解析；https 顶 IP 用独立 socket + SNI=真实域名（保证书校验）。
+    有 HTTPS_PROXY 时 https 走 HTTP CONNECT 隧道，不直连顶 IP。"""
     if scheme == "https":
         ctx = ssl.create_default_context()
+        px = _proxy_for(host)
+        if px:
+            h = http.client.HTTPSConnection(px[0], px[1], timeout=timeout, context=ctx)
+            h.set_tunnel(host, port)
+            return h
         if ip:
             h = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
             raw = socket.create_connection((ip, port), timeout=timeout)
