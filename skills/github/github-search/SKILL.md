@@ -25,13 +25,13 @@ description: "GitHub 开源项目搜索与筛选子技能——按需求把 GitH
 2. 本技能根目录的 `github/.env` 里那一行 `GITHUB_TOKEN`（注意位置在 `github/` 目录、与母 `SKILL.md` 同级，不在 `github-search/` 下）。这份是 classic PAT，前缀 `ghp_`、长度 40、**scope 为空**（用 `X-OAuth-Scopes` 头核对），实测读公开仓库够用——**但也只够读**：拿它建仓、推送、发 release 一律回 404 `Not Found`。本条的顺序只适用于**检索**这一条主线；任何写操作回 `github-push` 第 1 步取含 `repo` 的凭证，不要沿用这里的"先命中先用"。
 3. 都没有：匿名模式
 
-取到之后用一条请求核对真实额度，不要凭记忆：
+取到之后用一条请求核对真实额度，不要凭记忆（含代码搜索独立桶 `code_search`）：
 
 ```bash
-"$GH" api rate_limit --jq '{search:.resources.search,core:.resources.core}'
+"$GH" api rate_limit --jq '{search:.resources.search,code_search:.resources.code_search,core:.resources.core}'
 ```
 
-实测三档数字：匿名 `search` 10 次/分钟、`core` 60 次/小时；带任一 token `search` 30 次/分钟、`core` 5000 次/小时；匿名的 `code_search` 走 60 次/小时档，因此代码检索必须带 token。`rate_limit` 的 `resources` 里还有 `integration`（GitHub App 的独立桶）等其它桶——分桶各自独立，查额度时按端点类型看对应桶，不要用 core 的剩余去推断 search 桶。
+实测三档数字：匿名 `search` 10 次/分钟、`core` 60 次/小时；带任一 token `search` 30 次/分钟、`core` 5000 次/小时。代码搜索走独立的 `code_search` 桶：带 token 实测 10 次/分钟；**匿名请求 `search/code` 直接回 401（不可用，与 `references/search.md` 表格口径一致）**，因此代码检索必须带 token。`rate_limit` 的 `resources` 里还有 `code_search`、`integration`（GitHub App 的独立桶）等其它桶——分桶各自独立，查额度时按端点类型看对应桶，不要用 core 的剩余去推断 search 桶。
 
 **产出**：一个已确认额度档位的会话，以及 `$GH`（路径见 `github-push` 第 0 步，本机 `gh` 不在 PATH）。
 
@@ -87,8 +87,22 @@ token 值不打印、不回显，只报 scopes 与剩余次数。
 # 限定词直接作为查询词传，与参数混用等价
 "$GH" search repos topic:github 'stars:>5000'
 
-# 路线二：搜代码内容（需 token，帮助文档明确说这是旧版引擎，结果可能与网页不一致、不支持正则）
+# 路线二：搜代码内容（代码检索必须带 token：匿名请求 search/code 回 401，实测）
+# 通道 A：gh search code——简单词 + 过滤参数。CLI 帮助原文：这是 legacy 旧引擎，
+# 不支持正则、结果可能与网页不一致。简单检索够用，复杂语法别走这条。
 "$GH" search code panic --repo cli/cli --limit 20 --json path,url,repository
+"$GH" search code "connection refused" --owner acme --language typescript --limit 30 --json path,url,repository
+"$GH" search code panic --repo cli/cli --extension go --match path --limit 20   # --extension 过滤扩展名；--match {file|path} 限定命中在内容或路径
+# 通道 B：REST Search API——完整 Web 语法（正则、symbol:、in:、布尔 OR 全可用，与网页同一引擎）。
+# 复杂语法一律走这里；q 里的特殊字符需 URL 编码（: → %3A，/ → %2F，空格 → +）。
+# 额度独立桶 code_search（带 token 实测 10 次/分钟，与 search 桶 30 次/分钟分开算），匿名 401。
+"$GH" api "search/code?q=repo%3Acli%2Fcli+%22connection+refused%22&per_page=30" --jq '.total_count'
+"$GH" api "search/code?q=language%3Ago+symbol%3AWithContext&per_page=30" --jq '.total_count'   # symbol: 走 B
+# 通道 C：Web 搜索页——登录后 github.com/search?q=<编码后检索式>&type=code，语法与通道 B 相同，
+# 需要可视化浏览、看命中片段上下文、点 Show identical files 时用。
+# 四层语法（裸词/精确串、布尔、正则、限定符全表）、可直接抄的配方库、引擎差异对照、
+# 官方限制清单与全量兜底（clone 后 git grep -n / rg）：见 references/code-search-syntax.md
+# 判据：检索式含 /…/、symbol:、in:、布尔 OR、path: 正则 → 走 B 或 C；只有裸词 + 一两个过滤参数 → 可用 A
 
 # 路线三/四：搜 issue 与 PR（判断一个项目是否活跃时用）
 "$GH" search issues --owner github --archived=false --state open --limit 20 --json url,title
@@ -114,6 +128,8 @@ token 值不打印、不回显，只报 scopes 与剩余次数。
 | issues | assignees, author, authorAssociation, body, closedAt, commentsCount, createdAt, id, isLocked, isPullRequest, labels, number, repository, state, title, updatedAt, url |
 | prs | 同 issues，另有 isDraft |
 | commits | author, commit, committer, id, parents, repository, sha, url |
+
+通道 B（REST `search/code`）返回的是 REST 结构，与上表 CLI `--json` 字段不同：顶层 `total_count` / `incomplete_results`，命中项在 `items[]`（`items[].path`、`items[].repository.full_name`、`items[].html_url`），命中片段在 `items[].text_matches[]`（`fragment`、`matches[].text`/`type`）。`incomplete_results=true` 表示结果不全，收窄 `q` 再搜。
 
 **产出**：每组 query 的原始结果，30 到 50 条一组。
 
