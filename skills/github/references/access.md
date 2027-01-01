@@ -234,6 +234,7 @@ git -c http.sslVerify=false ...         # 仅限自签/中间人代理环境，�
 Windows 侧三个高频坑：
 
 - **MSYS `/tmp` 不跨调用**：Git Bash 里 `curl -o /tmp/x` 写的临时目录可能在下一次调用就不在了。下载目标用 `$USERPROFILE/文件名` 或绝对 Windows 路径。
+- **MSYS 路径改写会破坏 `gh api` 的带前导斜杠端点**：Git Bash（MSYS）把 `gh api /rate_limit` 里的 `/rate_limit` 当成路径改写成 `D:/Git/rate_limit`，报 `invalid API endpoint: "D:/Git/rate_limit"`，**这不是网络/API 不通**——不要据此误判通路。规避：省略前导斜杠（`gh api rate_limit`），或设 `MSYS2_ARG_CONV_EXCL='*'` 关闭参数路径改写；`gh api` 的端点多以 `repos/...`、`user` 等无前导斜杠形态给出即安全。
 - **zip 里有一层子目录**：多数 release 包内是 `app-v1.0.0-windows-x86_64/`。解压后要把二进制从子目录移到目标 bin 根（`mv <子目录>/*.exe . && rmdir <子目录>`），否则调用方找不到。
 - **含中文的 JSON 负载不要写在命令行上**：直接在命令行 `-d '{"description":"中文"}'` 会被 Windows 本地编码破坏，返回 400 `Problems parsing JSON`。把负载写成 UTF-8 文件后用 `--data-binary @payload.json` 发送；`gh api` 那条对应写法是 `--input payload.json`。
 

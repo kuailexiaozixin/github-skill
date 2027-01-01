@@ -12,7 +12,8 @@ description: "GitHub 推送与认证子技能——把本地提交可靠地交�
 ## 前置准备（只列材料）
 
 - 一份可用的 `gh` 可执行文件，路径见第 0 步（复测：目录已进 PATH，但旧终端仍取不到，故一律按绝对路径绑定）
-- **首选一键推送** `github-push/scripts/push_with_probe.py <repo目录> [分支] [--dry-run]`：探测→选路→推送→核对远端一步到位，写操作默认强制重探（清缓存）、按 verdict 拼命令、顶 IP 前做 git≥2.55 版本硬门。`--dry-run` 只打印选路依据与命令不推送。bash 环境走 `push_repo.sh`。两者都在推送后用 `ls-remote` 核对远端 SHA（防假绿）。
+- **首选一键推送** `github-push/scripts/push_with_probe.py <repo目录> [分支] [--dry-run]`：探测→选路→**推送失败自动降级重探**（`direct→proxy→topip` 级联，见第 3.5 步）→核对远端一步到位，写操作默认强制重探（清缓存）、按 verdict 拼命令、顶 IP 前做 git≥2.55 版本硬门。`--dry-run` 只打印选路依据与命令不推送；`--no-cascade` 可关掉级联只推首选一条。bash 环境走 `push_repo.sh`。推送后用 `ls-remote` 核对远端 SHA（防假绿）。
+- **最后兜底（git 协议全断、仅 `api.github.com` 可达）** `github-push/scripts/push_via_rest.py <repo目录> [分支] [--dry-run]`：走 REST Git Data API（`git/blobs`→`trees`→`commits`→`PATCH refs`），见第 4.5 步。只在 `push_with_probe.py` 三条 git 通路全失败时使用（产出单条同步 commit，不保留逐条历史）。
 
 - `GITHUB_TOKEN` 用户环境变量：`github-push/scripts/push_repo.sh` 只认环境变量与注册表 `HKCU\Environment`，不读任何文件。实测本机该变量长度 40、前缀 `gho_`，复测同形。**技能根目录 `github/.env` 里那枚是另一个 token（前缀 `ghp_`、只读 classic PAT），脚本不读它**，别拿它当推送凭证
 - 目标仓库全名 `owner/repo`，且当前凭证对它有所写权限
@@ -171,6 +172,14 @@ git -C <repo> tag -a v1.0.0 -m "v1.0.0" && git -C <repo> push origin v1.0.0
 
 **出口**：进入第 5 步核对。回显里的 SHA 只是本地计算结果，未经远程确认。
 
+## 3.5 推送失败自动降级重探（级联）
+
+**问题**：probe 判定的首选通路（如 `direct`）在间歇性 reset 场景下并不可靠——直连失败往往只体现在 `git push` 这一步，当前首选一旦失败就停在 `return 1`，需要人工重跑才轮到 `proxy / topip`。
+
+**动作**：`push_with_probe.py` 默认**级联**——首选 verdict 优先，其后按 `direct→proxy→topip` 补齐为路由队列（只保留当场可行的：direct 需 `direct_git`、proxy 需探到端口、topip 需候选 IP 且 git≥2.55）。每条通路失败/超时后**重探一次**（清缓存，拿最新 IP/端口）再试下一条，任一成功并经 `ls-remote` 核对即返回 0；全部失败才返回 1 并提示改用 REST 兜底（§4.5）。
+
+**出口**：`[OK] 远端已收到 <分支> = <sha>（通路 <route>，防假绿通过）`。要回到旧行为（只推首选一条、不降级）加 `--no-cascade`。
+
 ## 4 多 IP 重试推送
 
 **输入**：仓库目录、`owner/repo`、分支（默认 `main`）。
@@ -203,6 +212,26 @@ bash "<技能根目录>/github-push/scripts/push_repo.sh" <repo本地目录> <ow
 
 **出口**：脚本用 `-c` 传配置，不写入仓库配置文件，无需清理；代价是这条路径关闭了 TLS 证书校验（IP 与域名不匹配），只在直连不通时使用。为什么必须关校验、为什么凭证走 extraheader 而不拼进 URL，见 `references/push.md`。
 
+## 4.5 REST 兜底推送（git 协议全断、仅 api.github.com 可达时的最后通路）
+
+**何时用**：`push_with_probe.py` 的 `direct / proxy / topip` 三条 git 通路**全失败**，但 `api.github.com` 仍可达（`gh api user` 能返回）——即「git 协议域名 github.com 被整体阻断，只有 REST 域名通」这一极端场景。
+
+**动作**：
+
+```bash
+python "<技能根目录>/github-push/scripts/push_via_rest.py" <repo本地目录> [分支] [--dry-run] [--message MSG]
+```
+
+脚本走 GitHub REST Git Data API：`POST /git/blobs`（逐文件）→ 自底向上 `POST /git/trees` → `POST /git/commits`（父=远端分支当前 HEAD）→ `PATCH /git/refs/heads/<分支>`（`force=false` 快进）→ `GET` 复核。
+
+**产物与代价（用前必读）**：产出**单条同步 commit**（树=本地分支整棵树），**不保留本地逐条 commit 历史**——这是 git 协议全断下的取舍，任何 git 通路可用时优先 `push_with_probe.py`。快进保护：远端 HEAD 不是本地分支祖先（远端有本地缺的提交）时**拒绝执行**，绝不覆盖（不 force）。
+
+**硬坑（实测）：blob 必须取 git 对象字节，不能读工作区文件**。Windows 工作区是 CRLF、git 对象常为 LF，直接读工作区字节上传得到的 blob SHA 与本地 git blob SHA 不一致，随后 `POST /git/trees` 会 422 `tree.sha <sha> is not a valid blob`。因此脚本一律 `git cat-file blob <sha>` 取对象字节，**并在每次上传后断言服务端返回的 SHA 等于本地 blob SHA**，不一致立即中止（宁失败不推错树）。凭证来源：环境变量 `GITHUB_TOKEN` → 注册表 `HKCU\Environment` → `gh auth token` 子进程（不打印、不写文件）；api.github.com 需挂代理时用 `HTTPS_PROXY` 环境变量（脚本内 urllib 会自动生效）。
+
+退出码：`0` 成功并复核；`2` 非仓库；`3` api.github.com 不可达；`4` 无 token 或仓库/分支不可见；`5` 非快进保护（远端有本地缺的提交，先 fetch/merge）；`1` 写操作失败；`6` 校验不一致（blob/树不匹配，已中止未推）。
+
+**出口**：`[OK] 远端 <分支> = <sha>（REST 通路，防假绿通过）` 即成功；再按第 5 步用 `gh api` 复核一次。
+
 ## 5 核对远程真的收到
 
 **输入**：本地分支与 `owner/repo`。
@@ -215,6 +244,8 @@ git -C <repo> rev-parse HEAD
 ```
 
 实测：`git ls-remote https://github.com/cli/cli HEAD` 与 `gh api repos/cli/cli/commits/trunk --jq .sha` 返回同一个 SHA `b6770c8bc54c72e74e785c307850446b8e10be9d`，两条通道读到的是一致的。核对时分支名要用目标仓库真实存在的分支——同一次实测里 `commits/main` 对 `cli/cli` 返回 422 `No commit found for SHA: main`，因为该仓库默认分支是 `trunk`（用 `gh api repos/<owner>/<repo> --jq .default_branch` 先问出来）。
+
+> **MSYS 坑**：Git Bash 会把 `gh api /rate_limit` 里的 `/rate_limit` 改写成 `D:/Git/rate_limit`，报 `invalid API endpoint: "D:/Git/rate_limit"`——这是 shell 路径改写，**不是 API 不通**，别据此误判通路。端点省略前导斜杠（`gh api repos/...` 本就无前导斜杠），或 `MSYS2_ARG_CONV_EXCL='*' gh api ...`。
 
 **产出**：两个 40 位 SHA。
 

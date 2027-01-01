@@ -64,6 +64,10 @@ Basic 用户名固定为 `x-oauth-basic`，配合 `gho_` 前缀的 OAuth token �
 
 曾在 git 层全断（直连被 reset、候选 IP 都连不上、只有代理能推，而当次任务另有「不开代理」约束）时用 GitHub Git Data API 完成过推送：`POST /git/blobs` 逐文件建对象 → `POST /git/trees`（带 `base_tree` 为远端默认分支当前 tree）→ `POST /git/commits`（`parents` 为远端默认分支当前 SHA）→ `PATCH /git/refs/heads/<默认分支>`（`force=false` 快进）。当次该仓库默认分支是 `main`；换仓库先查 `.default_branch`，不要照抄。
 
+该流程现已脚本化为 `github-push/scripts/push_via_rest.py`（见 `github-push/SKILL.md` §4.5），仍是**兜底、非常规通路**——`push_with_probe.py` 的三条 git 通路（direct/proxy/topip）全失败才用。
+
+【硬坑·实测】上传 blob 必须用 `git cat-file blob <sha>` 取 **git 对象字节**，不能读工作区文件：Windows 工作区是 CRLF、git 对象常为 LF，读工作区上传得到的 blob SHA 与本地 git blob SHA 不一致，`POST /git/trees` 会返回 422 `tree.sha <sha> is not a valid blob`。脚本每次上传后断言服务端返回的 SHA 等于本地 blob SHA，不一致立即中止（宁失败不推错树）。
+
 **这是应急手段，不写进 `github-push` 主流程，理由是使用它有实质代价**：
 
 - **绕开推送保护**：GitHub 的密钥扫描与规则拦截（GH013）挂在 git push 链路上，用 API 直接建对象可能不触发。用它之前必须自行按 `github-skill` 第 7 节③扫一遍凭据字面量，不能省。

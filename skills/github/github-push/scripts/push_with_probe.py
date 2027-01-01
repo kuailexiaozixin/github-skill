@@ -84,71 +84,112 @@ def _git_prefix(verdict: str, out: dict) -> list[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="探测→选路→推送一步到位（写操作默认强制重探）")
+    ap = argparse.ArgumentParser(description="探测→选路→推送→核对，失败自动降级重探（一步到位）")
     ap.add_argument("repo_dir", help="Git 仓库根目录（绝对路径）")
     ap.add_argument("branch", nargs="?", default="main", help="分支，默认 main")
     ap.add_argument("--dry-run", action="store_true", help="只打印选路依据与命令，不 push")
+    ap.add_argument("--no-cascade", action="store_true",
+                    help="关闭自动降级：只按首选 verdict 推一次（旧行为）；默认失败后按 direct→proxy→topip 降级并逐条重探")
     args = ap.parse_args()
 
     # 批判2：写操作强制 no-cache —— 清掉进程内缓存再探。
     probe_mod._cache.update(at=0.0, out=None)
     out = probe_mod.probe()
-    verdict = out["verdict"]
-    print(f"[probe] verdict={verdict}  hint={out['hint']}  cache={out['cache']}")
-
-    if verdict == "none":
-        print("[FAIL] 三条通路均不可达，把失败原文交用户")
+    print(f"[probe] verdict={out['verdict']}  hint={out['hint']}  cache={out['cache']}")
+    if out["verdict"] == "none":
+        print("[FAIL] 三条通路均不可达；若 api.github.com 可达可改用 REST 兜底 push_via_rest.py，否则把失败原文交用户")
         return 3
 
-    try:
-        prefix = _git_prefix(verdict, out)
-    except RuntimeError as exc:
-        print(f"[FAIL] {exc}")
-        return 4
+    # 通路队列：首选 verdict 优先，其后按 direct→proxy→topip 补齐（去重、仅保留可行者）。
+    # 「可行」判据：direct 需直连 git 通；proxy 需探到可用端口；topip 需有候选 IP 且 git>=2.55。
+    recommended = out["verdict"]
+    order = ["direct", "proxy", "topip"]
+    if recommended in order:
+        order = [recommended] + [r for r in order if r != recommended]
 
-    cmd = ["git"] + prefix + ["push", "origin", args.branch]
-    shown = " ".join(cmd)
-    print(f"[plan] {shown}")
+    def _viable(route: str) -> bool:
+        if route == "direct":
+            return out.get("direct_git") is True
+        if route == "proxy":
+            return bool(out.get("open_proxy_port"))
+        if route == "topip":
+            return bool(out.get("top_ip_candidates")) and _git_version_ok_for_curlopt_resolve()[0]
+        return False
 
-    # 可选 token：仅在环境/注册表有值时用 extraheader（不拼进 URL、不回显）
+    routes = [r for r in order if _viable(r)]
+    if not routes:
+        print("[FAIL] 无可行通路（首选不可用且无可降级项），把失败原文交用户")
+        return 3
+
     tok = _token()
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    if tok:
-        b64 = base64.b64encode(f"x-oauth-basic:{tok}".encode()).decode()
-        # 插到 git 与 push 之间（extraheader 属于 -c 传输配置）
-        cmd = ["git"] + prefix + [f"-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64}", "push", "origin", args.branch]
-        print("[plan] 凭证走 extraheader（值不回显）")
-
-    if args.dry_run:
-        print("[dry-run] 未执行 push")
-        return 0
-
     repo = Path(args.repo_dir).resolve()
     if not (repo / ".git").exists():
         print(f"[FAIL] 不是 Git 仓库: {repo}")
         return 2
-    try:
-        r = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, timeout=300)
-    except subprocess.TimeoutExpired:
-        print("[FAIL] push 超时（300s）")
-        return 5
-    if r.returncode != 0:
-        print("[FAIL] push 失败:")
-        print((r.stderr or r.stdout or "")[-2000:])
-        return 1
 
-    # 批判1：推送后核对远端真的收到（不靠 push 的退出码自证）
-    ls = subprocess.run(["git"] + prefix + ["ls-remote", "origin", f"refs/heads/{args.branch}"],
-                        cwd=str(repo), env=env, capture_output=True, text=True, timeout=60)
-    local_sha = subprocess.run(["git", "rev-parse", args.branch], cwd=str(repo),
-                               capture_output=True, text=True, timeout=10).stdout.strip()
-    remote_sha = (ls.stdout or "").split()[0] if ls.stdout and ls.stdout.split() else ""
-    if local_sha and remote_sha == local_sha:
-        print(f"[OK] 远端已收到 {args.branch} = {local_sha[:12]}（防假绿通过）")
+    if args.dry_run:
+        for r in routes:
+            p = _git_prefix(r, out)
+            print(f"[plan:{r}] git {' '.join(p)} push origin {args.branch}")
+        print(f"[dry-run] 未执行 push；cascade={'关' if args.no_cascade else '开'}，尝试通路顺序: {routes}")
         return 0
-    print(f"[WARN] push 返回成功但远端 SHA 不一致: local={local_sha[:12]} remote={remote_sha[:12]}")
-    return 6
+
+    # 可选 token：仅在环境/注册表有值时用 extraheader（不拼进 URL、不回显）
+    extra = []
+    if tok:
+        b64 = base64.b64encode(f"x-oauth-basic:{tok}".encode()).decode()
+        extra = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64}"]
+        print("[plan] 凭证走 extraheader（值不回显）")
+
+    last_err = ""
+    for i, route in enumerate(routes):
+        # 非首条通路：重探拿最新 IP/端口（直连间歇 reset 场景下，前一条死不代表后一条也死）
+        if i > 0:
+            probe_mod._cache.update(at=0.0, out=None)
+            out = probe_mod.probe()
+            print(f"[probe] 降级重探（切 {route}）: verdict={out['verdict']}")
+        try:
+            prefix = _git_prefix(route, out)
+        except RuntimeError as exc:
+            print(f"[{route}] 选路失败：{exc}")
+            last_err = str(exc)
+            if args.no_cascade:
+                return 4
+            continue
+        cmd = ["git"] + prefix + extra + ["push", "origin", args.branch]
+        print(f"[plan:{route}] {' '.join(cmd)}")
+        try:
+            r = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            print(f"[{route}] push 超时（300s），换下一通路")
+            last_err = "timeout"
+            if args.no_cascade:
+                return 5
+            continue
+        if r.returncode != 0:
+            print(f"[{route}] push 失败:\n{(r.stderr or r.stdout or '')[-1200:]}")
+            last_err = (r.stderr or r.stdout or "")[-400:]
+            if args.no_cascade:
+                return 1
+            continue
+
+        # 批判1：同通路核对远端真收到（不靠 push 退出码自证）
+        ls = subprocess.run(["git"] + prefix + extra + ["ls-remote", "origin", f"refs/heads/{args.branch}"],
+                            cwd=str(repo), env=env, capture_output=True, text=True, timeout=60)
+        local_sha = subprocess.run(["git", "rev-parse", args.branch], cwd=str(repo),
+                                   capture_output=True, text=True, timeout=10).stdout.strip()
+        remote_sha = (ls.stdout or "").split()[0] if ls.stdout and ls.stdout.split() else ""
+        if local_sha and remote_sha == local_sha:
+            print(f"[OK] 远端已收到 {args.branch} = {local_sha[:12]}（通路 {route}，防假绿通过）")
+            return 0
+        print(f"[WARN] {route} push 成功但远端 SHA 不一致: local={local_sha[:12]} remote={remote_sha[:12]}")
+        last_err = "verify mismatch"
+
+    print(f"[FAIL] 通路 {routes} 均失败: {last_err[:400]}")
+    print("提示：git 协议全断时，若 api.github.com 可达，改用 REST 兜底 python push_via_rest.py <repo> [分支]")
+    return 1
 
 
 if __name__ == "__main__":
